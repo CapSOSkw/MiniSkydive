@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from . import azure
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
@@ -65,6 +66,12 @@ def resolve_ws_proxy(ws_url: str) -> str | None:
     if parsed.hostname and urllib.request.proxy_bypass(f"{parsed.hostname}:{port}"):
         return None
     proxies = urllib.request.getproxies()
+    # The HTTP client adds loopback-only NO_PROXY. On macOS this alone
+    # makes urllib ignore the system proxy, including when launched by Finder.
+    if set(proxies) == {"no"} and hasattr(urllib.request, "getproxies_macosx_sysconf"):
+        if urllib.request.proxy_bypass_macosx_sysconf(f"{parsed.hostname}:{port}"):
+            return None
+        proxies = urllib.request.getproxies_macosx_sysconf()
     for scheme in ("wss", "https", "http", "ws"):
         cand = (proxies.get(scheme) or "").strip()
         if cand:
@@ -138,6 +145,8 @@ def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[st
     if model and "model" not in q:
         q["model"] = model
     final_url = urlunparse(parsed._replace(query=urlencode(q)))
+    if azure.is_azure_v1(final_url, realtime=True):
+        return final_url, {"api-key": token} if token else {}
     headers = {"OpenAI-Beta": "realtime=v1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -240,6 +249,7 @@ class RealtimeSessionBridge:
         on_task_open: Callable[[str], Awaitable[None]],
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
+        voice_output: bool = False,
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -257,6 +267,13 @@ class RealtimeSessionBridge:
         self._ws: Any = None
         self._conn_task: asyncio.Task[Any] | None = None
         self._ready = asyncio.Event()
+        self._azure_v1 = False
+        self._voice_output = voice_output
+        self._voice_id: str | None = None
+        self._voice_text = ""
+        self._voice_generation = 0
+        self._response_active = False
+        self._rejected = False
         self._send_lock = asyncio.Lock()
         self._closed = False
 
@@ -277,10 +294,14 @@ class RealtimeSessionBridge:
         self._turn_cancelled: bool = False
         self._active_turn_opened_task: bool = False
         self._gemini_transcript_buf: str = ""
-        self._exec_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._exec_queue: asyncio.Queue[str | dict[str, Any] | None] = asyncio.Queue()
         self._exec_worker_task: asyncio.Task[Any] | None = None
         self._turn_t0: float = 0.0
         self.last_ttft_ms: float | None = None
+
+    @property
+    def _azure_voice(self) -> bool:
+        return self._azure_v1 and self._voice_output
 
     def active_provider(self) -> str | None:
         return resolve_realtime_provider(self._get_cfg())
@@ -291,6 +312,7 @@ class RealtimeSessionBridge:
         return (prov, ws_url, sanitize_ascii_field(cfg.model), sanitize_api_token(cfg.api_key()))
 
     async def on_config_updated(self) -> None:
+        self._rejected = False
         prov = self.active_provider()
         if prov is None:
             await self._teardown_socket()
@@ -305,22 +327,25 @@ class RealtimeSessionBridge:
         if prov is None or self._closed:
             return False
         sig = self._config_signature(prov)
-        if (
-            self._ws is not None
-            and self.provider == prov
-            and self._conn_sig == sig
-            and self._conn_task is not None
-            and not self._conn_task.done()
-        ):
-            return True
+        if self._conn_sig == sig:
+            if self._rejected:
+                return False
+            if self._conn_task is not None and not self._conn_task.done():
+                if self._ws is not None:
+                    return self._ready.is_set()
+                # Preserve the connection loop's backoff when more PCM packets arrive.
+                if self._azure_v1:
+                    return False
         await self._teardown_socket()
         self.provider = prov
+        self._azure_v1 = prov == "openai_realtime" and azure.is_azure_v1(sig[1], realtime=True)
+        self._rejected = False
         self._conn_sig = sig
         self._openai_supports_image = True
         self._ready.clear()
         self._conn_task = asyncio.create_task(self._connection_loop(prov, sig))
         try:
-            await asyncio.wait_for(self._ready.wait(), timeout=8.0)
+            await asyncio.wait_for(self._ready.wait(), timeout=16.0 if self._azure_v1 else 8.0)
             return self._ws is not None
         except TimeoutError:
             return False
@@ -372,15 +397,26 @@ class RealtimeSessionBridge:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
+        if self._azure_voice:
+            self._voice_generation += 1
+            self._voice_id = None
+            self._voice_text = ""
+            await self._emit("reply.audio.stop")
         self._line_buf = ""
         while not self._exec_queue.empty():
             try:
                 self._exec_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        if self.provider == "openai_realtime" and self._ws is not None:
-            await self._ws_send({"type": "response.cancel"})
+        # Azure server VAD already interrupted the response. Clearing input here
+        # would discard the beginning of the very speech that triggered this event.
+        if (self.provider == "openai_realtime" and self._ws is not None
+                and not (self._azure_v1 and reason == "barge_in")):
+            if not self._azure_v1 or self._response_active:
+                await self._ws_send({"type": "response.cancel"})
             await self._ws_send({"type": "input_audio_buffer.clear"})
+        if self._azure_voice:
+            self._response_active = False
         if self._active_turn_opened_task:
             self._active_turn_opened_task = False
             await self._close_task("cancelled", reason)
@@ -458,6 +494,11 @@ class RealtimeSessionBridge:
             }
         )
 
+    async def _request_response(self) -> None:
+        field = "output_modalities" if self._azure_v1 else "modalities"
+        modality = "audio" if self._azure_voice else "text"
+        await self._ws_send({"type": "response.create", "response": {field: [modality]}})
+
     async def submit_text(self, text: str) -> bool:
         goal = text.strip()
         if not goal:
@@ -466,6 +507,8 @@ class RealtimeSessionBridge:
             await self._emit("ink.draw", shape="clear", params={})
             return True
         if not await self.ensure_connected():
+            if self._rejected:
+                return False
             await self._emit(
                 "error",
                 code="realtime",
@@ -488,14 +531,14 @@ class RealtimeSessionBridge:
                 content_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
                 self._frame_dirty_for_openai = False
                 self._last_openai_frame_seq = frame.seq
-            content_parts.append({"type": "input_text", "text": f"User request: {goal}\nEmit executable action line(s) now."})
+            content_parts.append({"type": "input_text", "text": goal if self._azure_voice else f"User request: {goal}\nEmit executable action line(s) now."})
             await self._ws_send(
                 {
                     "type": "conversation.item.create",
                     "item": {"type": "message", "role": "user", "content": content_parts},
                 }
             )
-            await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+            await self._request_response()
             return True
 
         # Gemini Live `clientContent`
@@ -537,6 +580,31 @@ class RealtimeSessionBridge:
             self._exec_queue.put_nowait(rem)
         self._exec_queue.put_nowait(None)  # sentinel marking end of model turn
 
+    async def _desktop_call(self, item: dict[str, Any]) -> None:
+        # The call is queued only after a completed response, never from audio transcripts.
+        call_id = item.get("call_id")
+        if not call_id:
+            return
+        generation = self._voice_generation
+        line = azure.desktop_command(item)
+        cmd = parse_action_line(line) if line else None
+        output: dict[str, Any] = {"ok": False, "error": "Invalid desktop action"}
+        if cmd and cmd.verb in azure.DESKTOP_VERBS and not self._turn_acted_gui:
+            if not self._active_turn_opened_task:
+                self._active_turn_opened_task = True
+                await self._open_task("Realtime voice command")
+            frame = self._get_latest_frame()
+            mapped = _convert_norm1000_cmd_to_session_space(cmd, frame, self._get_coord_space())
+            result = await self._execute_action(mapped, frame)
+            output = {"ok": result.ok, "simulated": result.simulated, "error": result.error}
+        if generation != self._voice_generation:
+            return
+        self._turn_acted_gui = True
+        await self._ws_send({
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(output)},
+        })
+
     async def _action_worker_loop(self) -> None:
         while not self._closed:
             item = await self._exec_queue.get()
@@ -544,6 +612,9 @@ class RealtimeSessionBridge:
                 await self._on_turn_finished()
                 continue
             if self._turn_cancelled:
+                continue
+            if isinstance(item, dict):
+                await self._desktop_call(item)
                 continue
             raw_line = item.strip().strip("`")
             if not raw_line or raw_line.lower() in ("plaintext", "text", "bash"):
@@ -573,6 +644,7 @@ class RealtimeSessionBridge:
         max_steps = max(1, self._get_max_steps())
 
         if self._turn_acted_gui and not self._turn_saw_terminal:
+            generation = self._voice_generation
             if self._step_count >= max_steps:
                 if self._active_turn_opened_task:
                     self._active_turn_opened_task = False
@@ -585,7 +657,7 @@ class RealtimeSessionBridge:
             cur_seq = (self._get_latest_frame().seq + 1) if self._get_latest_frame() else self._step_count
             fresh = await self._capture_fresh(cur_seq)
             next_frame = fresh or self._get_latest_frame()
-            if self._turn_cancelled:
+            if self._turn_cancelled or generation != self._voice_generation:
                 return
             self._reset_turn_state(reset_steps=False)
             await self._set_label("Working", "Action")
@@ -595,6 +667,10 @@ class RealtimeSessionBridge:
             )
             if self.provider == "openai_realtime":
                 await self._attach_openai_screen_item_if_needed(next_frame, force=True)
+                if self._azure_voice:
+                    if generation == self._voice_generation:
+                        await self._request_response()
+                    return
                 await self._ws_send(
                     {
                         "type": "conversation.item.create",
@@ -605,7 +681,7 @@ class RealtimeSessionBridge:
                         },
                     }
                 )
-                await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+                await self._request_response()
             elif self.provider == "gemini_live":
                 parts: list[dict[str, Any]] = []
                 if next_frame is not None:
@@ -644,7 +720,17 @@ class RealtimeSessionBridge:
             if "proxy" in conn_params:
                 ws_kwargs["proxy"] = resolve_ws_proxy(ws_url)
             try:
+                self._ready.clear()
+                self._response_active = False
                 async with websockets.connect(ws_url, **ws_kwargs) as ws:
+                    if self._azure_v1:
+                        await asyncio.wait_for(azure.configure_realtime(ws, build_realtime_system_prompt(), voice=self._azure_voice), 8.0)
+                        self._ws = ws
+                        self._ready.set()
+                        route = "proxy" if ws_kwargs.get("proxy") else "direct"
+                        print(f"[Azure] session.updated route={route} audio_out={self._azure_voice}", flush=True)
+                        await self._consume_openai_realtime(ws)
+                        continue
                     self._ws = ws
                     if provider == "openai_realtime":
                         await self._ws_send(
@@ -691,7 +777,21 @@ class RealtimeSessionBridge:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                print(f"[REALTIME:{provider}] Connection error: {exc}", flush=True)
+                if self._azure_v1:
+                    status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
+                    self._rejected = isinstance(exc, azure.SessionRejected) or status in (400, 401, 403, 404)
+                    detail = str(exc) if isinstance(exc, azure.SessionRejected) else (
+                        f"HTTP {status}" if status else type(exc).__name__
+                    )
+                    message = f"Azure Realtime: {detail}"
+                    if self._rejected:
+                        message += " (check deployment/key/settings and save again)"
+                    await self._emit("error", code="realtime", message=message)
+                    if self._rejected:
+                        self._ready.set()
+                        return
+                else:
+                    print(f"[REALTIME:{provider}] Connection error: {exc}", flush=True)
                 self._ws = None
                 self._ready.set()  # unblock waiters cleanly on fatal auth/connect failure
                 if self._closed:
@@ -700,6 +800,54 @@ class RealtimeSessionBridge:
             finally:
                 self._ws = None
 
+    async def _voice_event(self, event: dict[str, Any]) -> None:
+        """Play PCM immediately. Only structured function calls may enter the command queue."""
+        response = event.get("response") or {}
+        rid = event.get("response_id") or response.get("id")
+        if self._turn_cancelled or not self._voice_id or rid != self._voice_id:
+            return
+        kind = event["type"]
+        if kind == "response.output_audio.delta":
+            if chunk := event.get("delta"):
+                if self.last_ttft_ms is None and self._turn_t0 > 0:
+                    self.last_ttft_ms = round((time.perf_counter() - self._turn_t0) * 1000, 1)
+                    print(f"[Azure] first_audio_ms={self.last_ttft_ms}", flush=True)
+                if not self._active_turn_opened_task:
+                    self._active_turn_opened_task = True
+                    await self._open_task("Realtime voice command")
+                await self._emit("reply.audio", pcm=chunk)
+        elif kind == "response.output_audio_transcript.delta":
+            self._voice_text += event.get("delta") or ""
+            if self._voice_text.strip():
+                await self._emit("reply.partial", text=self._voice_text)
+        elif kind == "response.output_audio_transcript.done":
+            self._voice_text = event.get("transcript") or self._voice_text
+        elif kind == "response.done":
+            self._voice_id = None
+            self._response_active = False
+            state = response.get("status")
+            if state != "completed":
+                if state != "cancelled":
+                    details = response.get("status_details") or {}
+                    reason = (details.get("error") or {}).get("message") or details.get("reason") or state
+                    await self._emit("error", code="realtime", message=f"Azure Realtime: {reason}"[:200])
+                await self.cancel_current(reason="response_failed")
+                await self._set_label("Listening", None)
+                return
+            items = response.get("output") or []
+            text = self._voice_text.strip() or "".join(
+                part.get("transcript") or part.get("text") or ""
+                for item in items if item.get("type") == "message"
+                for part in (item.get("content") or [])
+            ).strip()
+            if text:
+                await self._emit("say", text=text)
+                print("[Azure] reply delivered", flush=True)
+            for item in items:
+                if item.get("type") == "function_call":
+                    self._exec_queue.put_nowait(item)
+            self._exec_queue.put_nowait(None)
+
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:
             if isinstance(raw, bytes):
@@ -707,13 +855,24 @@ class RealtimeSessionBridge:
             ev = json.loads(raw)
             etype = str(ev.get("type") or "")
 
-            if etype == "input_audio_buffer.speech_started":
+            if etype == "response.created":
+                self._response_active = True
+                if self._azure_voice:
+                    self._voice_id = (ev.get("response") or {}).get("id")
+                    self._voice_text = ""
+            elif self._azure_voice and etype.startswith("response."):
+                await self._voice_event(ev)
+            elif etype == "input_audio_buffer.speech_started":
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
+                if self._azure_voice:
+                    print("[Azure] speech_started", flush=True)
                 await self._emit("live.activity", who="user", active=True)
                 await self._set_label("Listening", None)
                 await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
             elif etype == "input_audio_buffer.speech_stopped":
+                if self._azure_voice:
+                    print("[Azure] speech_stopped", flush=True)
                 await self._emit("live.activity", who="user", active=False)
                 self._turn_t0 = time.perf_counter()
             elif etype == "conversation.item.input_audio_transcription.completed":
@@ -727,6 +886,17 @@ class RealtimeSessionBridge:
                 delta = str(ev.get("delta") or "")
                 self._enqueue_text_delta(delta)
             elif etype == "response.done":
+                self._response_active = False
+                response = ev.get("response") or {}
+                if self._azure_v1 and response.get("status") in ("failed", "cancelled", "incomplete"):
+                    self._line_buf = ""
+                    if response["status"] != "cancelled":
+                        details = response.get("status_details") or {}
+                        reason = (details.get("error") or {}).get("message") or details.get("reason") or response["status"]
+                        await self._emit("error", code="realtime", message=f"Azure Realtime: {reason}"[:200])
+                        await self.cancel_current(reason="response_failed")
+                        await self._set_label("Listening", None)
+                    continue
                 self._enqueue_turn_complete()
             elif etype == "error":
                 err_obj = ev.get("error") or {}
@@ -741,11 +911,11 @@ class RealtimeSessionBridge:
                                 "item": {
                                     "type": "message",
                                     "role": "user",
-                                    "content": [{"type": "input_text", "text": f"User request: {self._last_openai_goal}\nEmit executable action line(s) now."}],
+                                    "content": [{"type": "input_text", "text": self._last_openai_goal if self._azure_voice else f"User request: {self._last_openai_goal}\nEmit executable action line(s) now."}],
                                 },
                             }
                         )
-                        await self._ws_send({"type": "response.create", "response": {"modalities": ["text"]}})
+                        await self._request_response()
                     continue
                 if "cancel" not in msg.lower():
                     await self._emit("error", code="realtime", message=msg[:200])

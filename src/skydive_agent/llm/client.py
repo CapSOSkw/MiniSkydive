@@ -21,6 +21,7 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from .azure import is_azure_v1
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -116,6 +117,8 @@ class UnifiedDualModeLLM:
         return b[:-3] if b.endswith("/v1") else b
 
     async def _ensure_dedup_probe(self) -> bool:
+        if is_azure_v1(self.cfg.base_url):
+            return False
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
@@ -171,7 +174,10 @@ class UnifiedDualModeLLM:
             "X-SkyDive-Session-Id": safe_sid,
         }
         if key := sanitize_api_token(self.cfg.api_key()):
-            headers["Authorization"] = f"Bearer {key}"
+            if is_azure_v1(self.cfg.base_url):
+                headers["api-key"] = key
+            else:
+                headers["Authorization"] = f"Bearer {key}"
         if self._is_opencode_endpoint():
             headers["x-opencode-session"] = safe_sid if safe_sid.startswith("ses_") else f"ses_{safe_sid}"
         return headers
@@ -180,9 +186,18 @@ class UnifiedDualModeLLM:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
         return f"{base}/chat/completions"
 
+    def _generation_options(self, limit: int, temperature: float) -> dict[str, Any]:
+        # The Azure deployment ID is arbitrary. Avoid sampling overrides that
+        # reasoning models reject, including in the rescue and prefill paths.
+        if is_azure_v1(self.cfg.base_url):
+            return {"max_completion_tokens": limit}
+        return {"max_tokens": limit, "temperature": temperature}
+
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
+        if is_azure_v1(u):
+            return False
         if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
             return False
         if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
@@ -195,8 +210,7 @@ class UnifiedDualModeLLM:
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": self.cfg.action_max_tokens,
-            "temperature": 0.1,
+            **self._generation_options(self.cfg.action_max_tokens, 0.1),
         }
         if self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
@@ -210,8 +224,7 @@ class UnifiedDualModeLLM:
             "model": self.cfg.model,
             "messages": messages,
             "stream": False,
-            "temperature": 0.2,
-            "max_tokens": self.cfg.reflect_max_tokens,
+            **self._generation_options(self.cfg.reflect_max_tokens, 0.2),
             "response_format": {"type": "json_object"},
         }
         if self._supports_template_kwargs():
@@ -342,7 +355,7 @@ class UnifiedDualModeLLM:
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
+            rescue_payload.update(self._generation_options(512, 0.1))
             rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
@@ -380,13 +393,13 @@ class UnifiedDualModeLLM:
         fast_payload = self.build_fast_action_payload(req_msgs)
         fast_payload["stream"] = False
         fast_payload.pop("stream_options", None)
-        fast_payload["max_tokens"] = 1
+        fast_payload.update(self._generation_options(1, 0.1))
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self.cfg.dialect.lower() == "deepseek" and self._supports_template_kwargs():
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
-            slow_payload["max_tokens"] = 1
+            slow_payload.update(self._generation_options(1, 0.2))
             await asyncio.gather(_send(fast_payload), _send(slow_payload))
         else:
             await _send(fast_payload)

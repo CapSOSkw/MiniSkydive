@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from ..actions.esc_monitor import GlobalEscMonitor
 from ..actions.executor import (
@@ -664,10 +664,11 @@ class SkydiveAppSession:
                 )
 
             self._realtime = RealtimeSessionBridge(
+                voice_output="reply_pcm24" in self.client_capabilities,
                 cfg_getter=lambda: self.runtime.cfg.llm,
                 coord_space_getter=lambda: self.runtime.cfg.agent.coord_space,
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
-                latest_frame_getter=lambda: self.latest_app_frame or self._provide_latest_frame(self.latest_app_seq),
+                latest_frame_getter=self._realtime_frame,
                 fresh_frame_capturer=self._capture_fresh_frame,
                 action_executor=self._wire_executor.execute,
                 event_emitter=self.emit,
@@ -677,6 +678,15 @@ class SkydiveAppSession:
                 pcm24_to_16k=lambda pcm: resample_pcm16(pcm, 24000, 16000),
             )
         return self._realtime
+
+    def _realtime_frame(self) -> ScreenFrame | None:
+        # A Mac without screen permission can still talk. Don't block the
+        # WebSocket reader on a second, synchronous screen capture attempt.
+        if self.latest_app_frame is not None or (
+            "reply_pcm24" in self.client_capabilities and self._resolved_target() == "macos"
+        ):
+            return self.latest_app_frame
+        return self._provide_latest_frame(self.latest_app_seq)
 
     def _resolved_target(self) -> str:
         return normalize_device_target(self.runtime.cfg.agent.device_target, platform_override=sys.platform)
@@ -817,7 +827,14 @@ class SkydiveAppSession:
             allow_nan=False,
         )
         async with self._send_lock:
-            await self.ws.send_text(payload)
+            # A reply may still be in flight after the native client reconnects.
+            if getattr(self.ws, "application_state", None) == WebSocketState.DISCONNECTED:
+                return
+            try:
+                await self.ws.send_text(payload)
+            except WebSocketDisconnect:
+                # run() handles the disconnect and tears down this session.
+                return
 
     async def set_label(self, label: str, detail: str | None = None) -> None:
         if label != self.status_label or detail != self.status_detail:
@@ -1548,6 +1565,10 @@ class SkydiveAppSession:
         while True:
             await asyncio.sleep(0.65)
             if not self.live_on or self.mode == "dry-run" or self.runtime.cfg.agent.dry_run:
+                continue
+            # Realtime obtains its own frames. Never send a Chat Completions
+            # watch request to its WebSocket endpoint during a capture gap.
+            if self._realtime_active():
                 continue
             # Do not compete with slow-thinking frame recorder; only poll when idle or waiting in fast stream
             if not self.runtime.is_idle and not getattr(self.runtime, "_waiting_for_stream", False):

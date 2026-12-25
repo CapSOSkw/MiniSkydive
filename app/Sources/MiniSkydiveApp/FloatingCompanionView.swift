@@ -102,7 +102,8 @@ struct FloatingCompanionView: View {
 
             if let b = vm.bubble, !b.usesScreenCaption {
                 liveResponseCard(b)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transaction { $0.animation = nil }
+                    .transition(.identity)
             }
 
             switch drawer {
@@ -134,7 +135,6 @@ struct FloatingCompanionView: View {
             }
         )
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: drawer)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
     }
 
     // MARK: - Phase Badge Info
@@ -451,12 +451,16 @@ struct FloatingCompanionView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
 
-            if b.text.count > 260 {
-                ScrollView { content }
-                    .frame(height: 200)
-            } else {
+            ViewThatFits(in: .vertical) {
                 content
+                if #available(macOS 14.0, *) {
+                    ScrollView { content }
+                        .defaultScrollAnchor(.bottom)
+                } else {
+                    ScrollView { content }
+                }
             }
+            .frame(maxHeight: 200, alignment: .topLeading)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)

@@ -101,6 +101,9 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var permissionBannerDismissed: Bool = false
 
     private var bubbleDismissWork: DispatchWorkItem?
+    private var replyPresentation = ReplyPresentation()
+    private var pendingReply: LiveBubble?
+    private var replyFlush: Task<Void, Never>?
     private var permissionTimer: Timer?
     private var lastScreenRetryAt: Date = .distantPast
     private var cancellables = Set<AnyCancellable>()
@@ -211,7 +214,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
         var env: [String: String] = [:]
         if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
-            env["SKYDIVE_DS_LLM_DIALECT"] = savedDialect
+            env["SKYDIVE_DS_DIALECT"] = savedDialect
         }
         if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
             env["SKYDIVE_API_BASE_URL"] = savedURL
@@ -439,6 +442,10 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     func dismissBubble() {
+        if bubble?.isTranscript == false {
+            replyPresentation.dismiss()
+            cancelReplyFlush()
+        }
         bubbleDismissWork?.cancel()
         bubble = nil
     }
@@ -584,6 +591,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         hotkeys.onEscapePressed = { [weak self] isDouble in
             Task { @MainActor in
                 guard let self else { return }
+                self.session.stopReplyPlayback()
                 if self.overlay.handlesEscape && !isDouble {
                     self.overlay.clearInk()
                 }
@@ -592,6 +600,44 @@ final class MiniSkydiveViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func cancelReplyFlush() {
+        replyFlush?.cancel()
+        replyFlush = nil
+        pendingReply = nil
+    }
+
+    private func resetStreamingReply() {
+        cancelReplyFlush()
+        replyPresentation.reset()
+    }
+
+    private func updateReply(_ text: String, final: Bool) {
+        guard let next = replyPresentation.update(text, final: final, captions: routeRepliesToCaptions) else { return }
+        if final || bubble?.id != next.id {
+            cancelReplyFlush()
+            renderReply(next)
+            return
+        }
+        // Show the first and last snapshots immediately. Coalesce bursts between them.
+        pendingReply = next
+        guard replyFlush == nil else { return }
+        replyFlush = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+            guard let self, !Task.isCancelled, let pending = self.pendingReply else { return }
+            self.replyFlush = nil
+            self.pendingReply = nil
+            self.renderReply(pending)
+        }
+    }
+
+    private func renderReply(_ next: LiveBubble) {
+        if next.usesScreenCaption {
+            overlay.showCaption(next.text, ttlMs: next.isFinal ? 8000 : 15000, replyFinal: next.isFinal)
+        }
+        let timeout: Double? = next.isFinal ? (next.text.count > 160 ? nil : 12) : 15
+        presentBubble(next, autoDismissAfter: timeout)
     }
 
     private func presentBubble(_ newBubble: LiveBubble, autoDismissAfter seconds: Double?) {
@@ -614,6 +660,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 extension MiniSkydiveViewModel: SkydiveSessionDelegate {
     nonisolated func sessionDidChangeConnection(_ status: ConnectionStatus, detail: String?) {
         Task { @MainActor in
+            if status != .connected { self.resetStreamingReply() }
             self.connection = status
             self.connectionNote = (status == .connected) ? nil : detail
             if status == .connected {
@@ -659,17 +706,16 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
         }
     }
 
+    nonisolated func sessionDidUpdatePartialReply(_ text: String) {
+        Task { @MainActor in self.updateReply(text, final: false) }
+    }
+
+    nonisolated func sessionDidInterruptReply() {
+        Task { @MainActor in self.resetStreamingReply() }
+    }
+
     nonisolated func sessionDidReceiveReply(_ text: String) {
-        Task { @MainActor in
-            let useCaption = self.routeRepliesToCaptions && text.count <= 180
-            if useCaption {
-                self.overlay.showCaption(text, ttlMs: 8000, isTranscript: false)
-            }
-            self.presentBubble(
-                LiveBubble(text: text, isTranscript: false, isFinal: true, usesScreenCaption: useCaption),
-                autoDismissAfter: text.count > 160 ? nil : 12.0
-            )
-        }
+        Task { @MainActor in self.updateReply(text, final: true) }
     }
 
     nonisolated func sessionDidReceiveInk(_ instruction: InkDrawInstruction) {

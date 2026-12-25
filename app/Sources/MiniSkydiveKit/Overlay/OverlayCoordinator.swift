@@ -316,12 +316,14 @@ public final class OverlayController {
         }
     }
 
-    public func showCaption(_ text: String, ttlMs: Int? = nil, isTranscript: Bool = false) {
+    public func showCaption(_ text: String, ttlMs: Int? = nil, isTranscript: Bool = false, replyFinal: Bool? = nil) {
         if canvasPanel == nil { install() }
         guard let platter = subtitlePlatter, let scr = screen else { return }
         let avoidFrame = (floatingBarWindow?.isVisible == true) ? floatingBarWindow?.frame : nil
         platter.position(in: scr.visibleFrame, avoiding: avoidFrame)
-        if isTranscript {
+        if let replyFinal {
+            platter.show(text: text, interval: 0, done: replyFinal, append: false, ttlMs: ttlMs, snapshot: true)
+        } else if isTranscript {
             platter.transcript(text)
         } else {
             platter.show(text: text, interval: 0.025, done: true, append: false, ttlMs: ttlMs)

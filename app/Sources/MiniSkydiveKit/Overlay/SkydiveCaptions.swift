@@ -264,7 +264,7 @@ final class SkydiveSubtitlePlatter: NSPanel {
         show(text: delta, interval: 0, done: false, append: incremental, ttlMs: 2500)
     }
 
-    func show(text: String, interval: Double, done: Bool, append: Bool, ttlMs: Int? = nil) {
+    func show(text: String, interval: Double, done: Bool, append: Bool, ttlMs: Int? = nil, snapshot: Bool = false) {
         guard enabled else { return }
         let entering = !isVisible || dismissal != nil
         expiry?.invalidate()
@@ -286,7 +286,7 @@ final class SkydiveSubtitlePlatter: NSPanel {
             displayed += pending.joined()
             pending.removeAll()
         }
-        reveal(done: done, entering: entering, replacing: !append)
+        reveal(done: done, entering: entering, replacing: !append, snapshot: snapshot)
         if next < pending.count {
             let timer = Timer(timeInterval: max(0.016, interval), repeats: true) { [weak self] timer in
                 guard let self else { timer.invalidate(); return }
@@ -305,16 +305,49 @@ final class SkydiveSubtitlePlatter: NSPanel {
         }
     }
 
-    private func reveal(done: Bool, entering: Bool, replacing: Bool = false) {
+    private func reveal(done: Bool, entering: Bool, replacing: Bool = false, snapshot: Bool = false) {
         if next < pending.count {
             displayed += pending[next]
             next += 1
         }
         if displayed.utf8.count > 8192 { displayed = String(displayed.suffix(1024)) }
+        // Keep the left edge in place as successive words arrive.
+        let width = max(100, floor(min(host.bounds.width * 0.76, (snapshot ? 920 : 1250) * unit)))
         let layout = InkText(displayed, font: font, color: .white,
-                             maxWidth: max(100, floor(min(host.bounds.width * 0.76, 1250 * unit))),
+                             maxWidth: width,
                              maxLines: 4, keepLatest: true)
         let scale = backingScaleFactor
+        if snapshot {
+            // Apply the entire snapshot atomically. Never fade or restart a word timer
+            // on text which the reader can already see.
+            guard let image = bitmap(layout.size, scale: scale, draw: { layout.draw(in: $0, origin: .zero) }) else { return }
+            stream?.invalidate()
+            spring?.invalidate()
+            spring = nil
+            velocity = .zero
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let line = currentText ?? CALayer()
+            if line.superlayer == nil { clip.addSublayer(line) }
+            line.removeAnimation(forKey: "fade")
+            line.opacity = 1
+            line.contentsScale = scale
+            line.contents = image
+            line.frame = CGRect(origin: .zero, size: layout.size)
+            currentText = line
+            orb.update(done: done)
+            targetSize = CGSize(width: width + round(104 * unit), height: layout.size.height + round(42 * unit))
+            surfaceSize = targetSize
+            updateSurface()
+            if entering {
+                host.layer?.removeAnimation(forKey: "fade")
+                host.layer?.opacity = 1
+                alphaValue = 1
+                orderFrontRegardless()
+            }
+            CATransaction.commit()
+            return
+        }
         let line = CALayer()
         line.contentsScale = scale
         line.contents = bitmap(layout.size, scale: scale) { layout.draw(in: $0, origin: .zero) }

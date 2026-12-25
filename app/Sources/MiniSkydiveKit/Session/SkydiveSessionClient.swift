@@ -10,6 +10,8 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidUpdateVoiceActivity(speaking: Bool)
     func sessionDidReceiveTranscript(_ text: String, final: Bool)
     func sessionDidReceiveReply(_ text: String)
+    func sessionDidUpdatePartialReply(_ text: String)
+    func sessionDidInterruptReply()
     func sessionDidReceiveInk(_ instruction: InkDrawInstruction)
     func sessionDidUpdateTask(_ task: TaskRecord)
     func sessionDidExecuteClick(atDisplayPoint point: CGPoint)
@@ -19,6 +21,8 @@ public protocol SkydiveSessionDelegate: AnyObject {
 }
 
 public extension SkydiveSessionDelegate {
+    func sessionDidUpdatePartialReply(_ text: String) {}
+    func sessionDidInterruptReply() {}
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
 }
 
@@ -29,6 +33,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public let screenCapture = ScreenCaptureEngine()
     public let micCapture = MicCaptureEngine()
+    private let replies = RealtimeReplyPlayer()
     public let executor = QuartzActionExecutor()
 
     private var urlSession: URLSession!
@@ -88,6 +93,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         receiveTask = nil
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
+        replies.stop()
         micCapture.stop()
         Task { await screenCapture.stop() }
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
@@ -100,6 +106,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             micCapture.start()
             sendJSON(type: "live.start", data: [:])
         } else {
+            replies.stop()
             sendJSON(type: "live.stop", data: [:])
         }
     }
@@ -107,10 +114,16 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public func sendText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        replies.stop()
         sendJSON(type: "input.text.append", data: ["text": trimmed])
     }
 
+    public func stopReplyPlayback() {
+        replies.stop()
+    }
+
     public func sendStop(scope: String = "user") {
+        replies.stop()
         sendJSON(type: "computer.input.nack", data: ["scope": scope])
     }
 
@@ -282,7 +295,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "mode": driveMode ? "drive" : "dry-run",
             "modes": ["drive", "dry-run"],
             "displays": displays,
-            "capabilities": ["fresh_frame", "virtual_cursor"],
+            "capabilities": ["fresh_frame", "virtual_cursor", "reply_pcm24"],
         ])
     }
 
@@ -316,6 +329,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         guard !isStopped else { return }
         webSocket = nil
         receiveTask?.cancel()
+        replies.stop()
         micCapture.stop()
         Task { await screenCapture.stop() }
 
@@ -490,7 +504,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             let on = (d["on"] as? Bool) ?? false
             wantLive = on
             micCapture.isMuted = !on
-            if on { micCapture.start() }
+            if on { micCapture.start() } else { replies.stop() }
             notifyMain { $0.sessionDidChangeLiveState(on, provider: d["provider"] as? String) }
 
         case "live.activity":
@@ -504,10 +518,25 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notifyMain { $0.sessionDidReceiveTranscript(text, final: isFinal) }
             }
 
-        case "say":
+        case "reply.audio":
+            if let b64 = d["pcm"] as? String, let pcm = Data(base64Encoded: b64) {
+                replies.enqueue(pcm) { [weak self] message in
+                    self?.notifyMain { $0.sessionDidReceiveError(code: "playback", message: message) }
+                }
+            }
+
+        case "reply.audio.stop":
+            replies.stop()
+            notifyMain { $0.sessionDidInterruptReply() }
+
+        case "reply.partial", "say":
             let text = (d["text"] as? String) ?? ""
             if !text.isEmpty {
-                notifyMain { $0.sessionDidReceiveReply(text) }
+                if type == "reply.partial" {
+                    notifyMain { $0.sessionDidUpdatePartialReply(text) }
+                } else {
+                    notifyMain { $0.sessionDidReceiveReply(text) }
+                }
             }
 
         case "ink.draw":
