@@ -26,7 +26,7 @@ final class RealtimeReplyPlayer {
         return buffer
     }
 
-    func enqueue(_ pcm: Data, onFailure: @escaping (String) -> Void) {
+    func enqueue(_ pcm: Data, onComplete: (() -> Void)? = nil, onFailure: @escaping (String) -> Void) {
         queue.async { [weak self] in
             guard let self, let buffer = Self.buffer(from: pcm) else { return }
             if !self.connected {
@@ -48,12 +48,13 @@ final class RealtimeReplyPlayer {
                         guard let self, self.sequence == current else { return }
                         self.node.stop()
                         self.engine.pause()
+                        onComplete?()
                     }
                 }
                 if !self.node.isPlaying { self.node.play() }
                 self.reportedFailure = false
             } catch {
-                if !self.reportedFailure {
+                if onComplete != nil || !self.reportedFailure {
                     self.reportedFailure = true
                     onFailure("无法播放回复，请检查 Mac 声音输出设备。文字回复仍会显示。")
                 }

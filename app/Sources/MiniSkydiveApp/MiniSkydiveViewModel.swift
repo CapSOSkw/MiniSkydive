@@ -17,6 +17,7 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     let brainLauncher = BrainLauncher()
     let session: SkydiveSessionClient
+    lazy var voiceSettings = VoiceSettingsModel(session: session)
     let overlay = OverlayController()
     let hotkeys = GlobalHotkeyMonitor()
 
@@ -202,6 +203,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         permissionTimer?.invalidate()
         permissionTimer = nil
         hotkeys.stop()
+        voiceSettings.disconnected()
         session.disconnect()
         brainLauncher.stopIfOwned()
     }
@@ -591,6 +593,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         hotkeys.onEscapePressed = { [weak self] isDouble in
             Task { @MainActor in
                 guard let self else { return }
+                self.voiceSettings.stopPreview()
                 self.session.stopReplyPlayback()
                 if self.overlay.handlesEscape && !isDouble {
                     self.overlay.clearInk()
@@ -658,9 +661,20 @@ final class MiniSkydiveViewModel: ObservableObject {
 // MARK: - SkydiveSessionDelegate
 
 extension MiniSkydiveViewModel: SkydiveSessionDelegate {
+    nonisolated func sessionDidReceiveVoiceStyle(_ style: String) {
+        Task { @MainActor in self.voiceSettings.load(defaultStyle: style) }
+    }
+
+    nonisolated func sessionDidReceiveVoiceResult(_ result: VoiceSettingsResult) {
+        Task { @MainActor in self.voiceSettings.receive(result) }
+    }
+
     nonisolated func sessionDidChangeConnection(_ status: ConnectionStatus, detail: String?) {
         Task { @MainActor in
-            if status != .connected { self.resetStreamingReply() }
+            if status != .connected {
+                self.resetStreamingReply()
+                self.voiceSettings.disconnected()
+            }
             self.connection = status
             self.connectionNote = (status == .connected) ? nil : detail
             if status == .connected {

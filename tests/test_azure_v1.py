@@ -285,3 +285,123 @@ def test_voice_style_reloads_without_changing_coral_or_desktop_rules(tmp_path, m
     for invalid in (b"  ", b"\xff", b"x" * 8193):
         path.write_bytes(invalid)
         assert azure.realtime_session("", voice=True)["session"] == initial
+
+
+def test_voice_options_accept_known_voices_and_reject_bad_values():
+    import pytest
+    from skydive_agent.llm import azure
+
+    assert len(azure.VOICES) == 10
+    for name in azure.VOICES:
+        opts = azure.VoiceOptions(name, 1.15, "简短回答。")
+        session = azure.realtime_session("", voice=True, options=opts)["session"]
+        assert session["audio"]["output"] == opts.output()
+        assert session["instructions"].endswith("简短回答。")
+        assert session["tools"] == [azure.DESKTOP_TOOL]
+    for args in [("bad",), ("echo", True), ("ash", 1.6), ("sage", 0.6), ("coral", 1, "你" * 2731)]:
+        with pytest.raises(ValueError):
+            azure.VoiceOptions(*args)
+
+
+def test_voice_preview_does_not_join_live_session_or_send_media(monkeypatch):
+    from skydive_agent.llm import azure
+
+    async def run():
+        ws = Socket()
+        bridge = make_bridge(monkeypatch, ws, AsyncMock(), voice=True)
+        ws.inbox.put_nowait({"type": "session.updated"})
+        await bridge.ensure_connected()
+        preview = Socket()
+
+        def connect(url, *, additional_headers, max_size):
+            return preview
+
+        monkeypatch.setattr(websockets, "connect", connect)
+        preview.inbox.put_nowait({"type": "session.updated"})
+        preview.inbox.put_nowait({"type": "response.output_audio.delta", "delta": "AQI="})
+        preview.inbox.put_nowait({"type": "response.output_audio.delta", "delta": "AwQ="})
+        preview.inbox.put_nowait({"type": "response.done", "response": {"status": "completed"}})
+        try:
+            assert await bridge.preview_voice(azure.VoiceOptions("cedar", 1.2)) == "AQIDBA=="
+            assert bridge._ws is ws and bridge.voice_options.name == "coral" and len(ws.sent) == 1
+            session = preview.sent[0]["session"]
+            assert session["audio"]["output"]["voice"] == "cedar"
+            assert session["audio"]["output"]["speed"] == 1.2
+            assert "tools" not in session
+            assert preview.sent[2]["response"]["tool_choice"] == "none"
+            assert [i["type"] for i in preview.sent[1]["item"]["content"]] == ["input_text"]
+            assert len(preview.sent) == 3
+        finally:
+            await bridge.aclose()
+    asyncio.run(run())
+
+
+def test_style_and_speed_update_in_place_only_after_ack(monkeypatch):
+    from skydive_agent.llm import azure
+    import pytest
+
+    async def run():
+        ws = Socket()
+        bridge = make_bridge(monkeypatch, ws, AsyncMock(), voice=True)
+        ws.inbox.put_nowait({"type": "session.updated"})
+        await bridge.ensure_connected()
+        try:
+            options = azure.VoiceOptions("coral", 1.2, "简短。")
+            ws.started.clear()
+            pending = asyncio.create_task(bridge.apply_voice(options))
+            await asyncio.wait_for(ws.started.wait(), 1)
+            assert not pending.done() and bridge.voice_options.speed == 1.0
+            assert ws.sent[-1]["session"]["audio"]["output"] == {"speed": 1.2}
+            assert ws.sent[-1]["session"]["instructions"].endswith("简短。")
+            ack = azure.realtime_session("", voice=True, options=options)["session"]
+            ws.inbox.put_nowait({"type": "session.updated", "session": ack})
+            assert await asyncio.wait_for(pending, 1) == "updated"
+            assert bridge.voice_options == options and bridge._ws is ws
+            ws.started.clear()
+            rejected = asyncio.create_task(bridge.apply_voice(azure.VoiceOptions()))
+            await asyncio.wait_for(ws.started.wait(), 1)
+            ws.inbox.put_nowait({"type": "error", "error": {"event_id": ws.sent[-1]["event_id"]}})
+            with pytest.raises(azure.SessionRejected):
+                await asyncio.wait_for(rejected, 1)
+            assert bridge.voice_options == options and bridge._ws is ws
+            bridge._response_active = True
+            with pytest.raises(azure.SessionRejected):
+                await bridge.apply_voice(azure.VoiceOptions("ash"))
+        finally:
+            await bridge.aclose()
+
+    asyncio.run(run())
+
+
+def test_voice_switch_reconnects_and_keeps_saved_defaults_on_error(monkeypatch):
+    from skydive_agent.llm import azure
+    import pytest
+
+    async def run():
+        ws = Socket()
+        bridge = make_bridge(monkeypatch, ws, AsyncMock(), voice=True)
+        previous = azure.VoiceOptions("marin", 1.15, "安静。")
+        assert await bridge.apply_voice(previous) == "deferred"
+        ws.inbox.put_nowait({"type": "session.updated"})
+        assert await bridge.ensure_connected()
+        assert ws.sent[0]["session"]["audio"]["output"] == previous.output()
+        try:
+            next_socket = Socket()
+
+            def connect(url, *, additional_headers, max_size):
+                return next_socket
+
+            monkeypatch.setattr(websockets, "connect", connect)
+            next_socket.inbox.put_nowait({"type": "session.updated"})
+            new = azure.VoiceOptions("cedar", 1.05, "平静。")
+            assert await bridge.apply_voice(new) == "reconnected"
+            assert bridge._ws is next_socket and next_socket.sent[0]["session"]["audio"]["output"] == new.output()
+            next_socket = Socket()
+            next_socket.inbox.put_nowait({"type": "error", "error": {"message": "unavailable"}})
+            with pytest.raises(azure.SessionRejected):
+                await bridge.apply_voice(previous)
+            assert bridge.voice_options == new
+        finally:
+            await bridge.aclose()
+
+    asyncio.run(run())

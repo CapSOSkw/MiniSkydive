@@ -7,6 +7,7 @@ struct SettingsWindowView: View {
 
     enum SectionTab: String, CaseIterable, Identifiable {
         case api = "API & Model"
+        case voice = "声音设置"
         case general = "General"
         case permissions = "Permissions"
         case shortcuts = "Shortcuts"
@@ -15,6 +16,7 @@ struct SettingsWindowView: View {
         var icon: (String, Color) {
             switch self {
             case .api: return ("key.horizontal.fill", MSDesign.sky)
+            case .voice: return ("waveform", MSDesign.indigo)
             case .general: return ("gearshape.fill", .gray)
             case .permissions: return ("lock.fill", MSDesign.emerald)
             case .shortcuts: return ("command", .gray)
@@ -43,6 +45,7 @@ struct SettingsWindowView: View {
             Group {
                 switch selectedTab ?? .api {
                 case .api: apiTab
+                case .voice: VoiceSettingsView(vm: vm, sound: vm.voiceSettings)
                 case .general: generalTab
                 case .permissions: permissionsTab
                 case .shortcuts: shortcutsTab

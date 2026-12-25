@@ -1,7 +1,9 @@
 """Azure OpenAI v1 wire formats for the macOS client's API key settings."""
 from __future__ import annotations
 
+import base64
 import json
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,7 +19,32 @@ def is_azure_v1(url: str, *, realtime: bool = False) -> bool:
     )
 
 
-def realtime_session(instructions: str, *, voice: bool = False) -> dict[str, Any]:
+VOICES = ("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
+
+
+@dataclass(frozen=True)
+class VoiceOptions:
+    name: str = "coral"
+    speed: float = 1.0
+    style: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.name not in VOICES:
+            raise ValueError("请选择有效音色")
+        if type(self.speed) not in (int, float) or not 0.7 <= self.speed <= 1.5:
+            raise ValueError("语速须在 0.70 到 1.50 之间")
+        if self.style is not None and (not isinstance(self.style, str) or len(self.style.encode()) > 8192):
+            raise ValueError("风格提示词不能超过 8192 字节")
+
+    def output(self) -> dict[str, Any]:
+        return {
+            "format": {"type": "audio/pcm", "rate": 24000},
+            "voice": self.name,
+            "speed": self.speed,
+        }
+
+
+def realtime_session(instructions: str, *, voice: bool = False, options: VoiceOptions = VoiceOptions()) -> dict[str, Any]:
     update: dict[str, Any] = {
         "type": "session.update",
         "session": {
@@ -43,13 +70,10 @@ def realtime_session(instructions: str, *, voice: bool = False) -> dict[str, Any
     }
     if voice:
         session = update["session"]
-        session["instructions"] = voice_instructions()
+        session["instructions"] = voice_instructions(options.style)
         session["tools"] = [DESKTOP_TOOL]
         session["output_modalities"] = ["audio"]
-        session["audio"]["output"] = {
-            "format": {"type": "audio/pcm", "rate": 24000},
-            "voice": "coral",
-        }
+        session["audio"]["output"] = options.output()
     return update
 
 
@@ -57,8 +81,10 @@ class SessionRejected(Exception):
     """A rejected update must never release queued audio to the default session."""
 
 
-async def configure_realtime(ws: Any, instructions: str, *, voice: bool = False) -> None:
-    await ws.send(json.dumps(realtime_session(instructions, voice=voice)))
+async def configure_realtime(
+    ws: Any, instructions: str, *, voice: bool = False, options: VoiceOptions = VoiceOptions()
+) -> None:
+    await ws.send(json.dumps(realtime_session(instructions, voice=voice, options=options)))
     while True:
         event = json.loads(await ws.recv())
         if event.get("type") == "session.updated":
@@ -88,8 +114,13 @@ VOICE_INSTRUCTIONS = (
 )
 
 
-def voice_instructions() -> str:
+def voice_instructions(override: str | None = None) -> str:
     """Read the local style at session creation, keeping tool constraints independent."""
+    style = read_voice_style() if override is None else override.strip() or DEFAULT_VOICE_STYLE
+    return f"{VOICE_INSTRUCTIONS}\n\nSpeaking style only:\n{style}"
+
+
+def read_voice_style() -> str:
     path = _default_user_data_dir() / "voice-style.txt"
     style = DEFAULT_VOICE_STYLE
     try:
@@ -97,7 +128,45 @@ def voice_instructions() -> str:
             style = path.read_text(encoding="utf-8-sig").strip() or style
     except (OSError, UnicodeError):
         pass  # A missing or unreadable preference must not block the microphone.
-    return f"{VOICE_INSTRUCTIONS}\n\nSpeaking style only:\n{style}"
+    return style
+
+
+async def preview_audio(ws: Any, options: VoiceOptions) -> str:
+    """One short, independent voice sample. No conversation, desktop context or tools."""
+    session = {
+        "type": "realtime", "output_modalities": ["audio"],
+        "audio": {"output": options.output()},
+        "instructions": (
+            "你是中文语音试听器。按照指定风格朗读用户提供的示例句，不加开场白，不解释，不执行任何操作。\n"
+            + ((options.style or "").strip() or DEFAULT_VOICE_STYLE)
+        ),
+    }
+    await ws.send(json.dumps({"type": "session.update", "session": session}))
+    pcm = bytearray()
+    while True:
+        event = json.loads(await ws.recv())
+        kind = event.get("type")
+        if kind == "error":
+            raise SessionRejected("Azure 未接受试听请求，请检查部署、音色和额度。")
+        if kind == "session.updated":
+            await ws.send(json.dumps({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "请朗读这句话：你好，我在。今天的日程已经准备好了。"}
+                ]},
+            }))
+            await ws.send(json.dumps({
+                "type": "response.create",
+                "response": {"output_modalities": ["audio"], "tool_choice": "none", "max_output_tokens": 256},
+            }))
+        elif kind == "response.output_audio.delta":
+            pcm.extend(base64.b64decode(event.get("delta", ""), validate=True))
+            if len(pcm) > 48000 * 12:
+                raise SessionRejected("试听音频过长，请缩短风格提示词。")
+        elif kind == "response.done":
+            if not pcm or len(pcm) % 2 or event.get("response", {}).get("status") != "completed":
+                raise SessionRejected("未收到完整的试听音频。")
+            return base64.b64encode(pcm).decode("ascii")
 
 
 DESKTOP_TOOL = {

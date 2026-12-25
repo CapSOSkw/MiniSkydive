@@ -39,6 +39,7 @@ from ..actions.executor import (
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
+from ..llm import azure
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
@@ -600,6 +601,8 @@ class SkydiveAppSession:
         self._utterance_emitted_ink: bool = False
         self._esc_monitor: GlobalEscMonitor | None = None
         self._realtime: RealtimeSessionBridge | None = None
+        self._voice_options = azure.VoiceOptions()
+        self._voice_preview: asyncio.Task[None] | None = None
 
         # Build a session-scoped SkyDiveRuntime with isolated KV memory, history, VAD,
         # and per-session LLM headers/image-dedup tracking (reusing the HTTP pool + ASR client).
@@ -665,6 +668,7 @@ class SkydiveAppSession:
 
             self._realtime = RealtimeSessionBridge(
                 voice_output="reply_pcm24" in self.client_capabilities,
+                voice_options=self._voice_options,
                 cfg_getter=lambda: self.runtime.cfg.llm,
                 coord_space_getter=lambda: self.runtime.cfg.agent.coord_space,
                 max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
@@ -1259,6 +1263,28 @@ class SkydiveAppSession:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
 
+    async def _voice_request(self, kind: str, data: dict[str, Any]) -> None:
+        request_id = data.get("request_id")
+        if not isinstance(request_id, str) or len(request_id) > 80:
+            return
+        try:
+            options = azure.VoiceOptions(data.get("name"), data.get("speed"), data.get("style"))
+            bridge = self._ensure_realtime_bridge()
+            if kind == "voice.preview":
+                pcm = await asyncio.wait_for(bridge.preview_voice(options), 18)
+                await self.emit("voice.result", request_id=request_id, status="preview", pcm=pcm)
+            else:
+                status = await bridge.apply_voice(options)
+                self._voice_options = options
+                await self.emit("voice.result", request_id=request_id, status=status)
+        except (ValueError, azure.SessionRejected) as exc:
+            await self.emit("voice.result", request_id=request_id, status="error", message=str(exc)[:160])
+        except TimeoutError:
+            await self.emit("voice.result", request_id=request_id, status="error", message="Azure 响应超时，请重试。")
+        except Exception as exc:
+            await self.emit("voice.result", request_id=request_id, status="error",
+                            message=f"声音请求失败，请检查网络和部署。({type(exc).__name__})")
+
     async def handle_json(self, raw_text: str) -> None:
         try:
             event = json.loads(raw_text)
@@ -1287,6 +1313,11 @@ class SkydiveAppSession:
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            if "reply_pcm24" in self.client_capabilities:
+                try:
+                    self._voice_options = azure.VoiceOptions(d.get("voice", "coral"), d.get("speed", 1.0))
+                except ValueError:
+                    self._voice_options = azure.VoiceOptions()
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:
@@ -1296,10 +1327,21 @@ class SkydiveAppSession:
                 "session.created",
                 session=self.session_id,
                 brain="skydive-agent/0.1",
+                **({"voice_default_style": azure.DEFAULT_VOICE_STYLE} if "reply_pcm24" in self.client_capabilities else {}),
                 provider=f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            return
+
+        if etype in ("voice.preview", "voice.cancel", "voice.apply") and "reply_pcm24" in self.client_capabilities:
+            if self._voice_preview is not None:
+                self._voice_preview.cancel()
+                self._voice_preview = None
+            if etype == "voice.preview":
+                self._voice_preview = asyncio.create_task(self._voice_request(etype, d))
+            elif etype == "voice.apply":
+                await self._voice_request(etype, d)
             return
 
         if etype == "media.frame.meta":
@@ -1654,6 +1696,9 @@ class SkydiveAppSession:
         except WebSocketDisconnect:
             pass
         finally:
+            if self._voice_preview is not None:
+                self._voice_preview.cancel()
+                await asyncio.gather(self._voice_preview, return_exceptions=True)
             if self._local_watch_task is not None:
                 self._local_watch_task.cancel()
                 await asyncio.gather(self._local_watch_task, return_exceptions=True)

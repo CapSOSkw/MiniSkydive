@@ -12,6 +12,8 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidReceiveReply(_ text: String)
     func sessionDidUpdatePartialReply(_ text: String)
     func sessionDidInterruptReply()
+    func sessionDidReceiveVoiceStyle(_ style: String)
+    func sessionDidReceiveVoiceResult(_ result: VoiceSettingsResult)
     func sessionDidReceiveInk(_ instruction: InkDrawInstruction)
     func sessionDidUpdateTask(_ task: TaskRecord)
     func sessionDidExecuteClick(atDisplayPoint point: CGPoint)
@@ -23,6 +25,8 @@ public protocol SkydiveSessionDelegate: AnyObject {
 public extension SkydiveSessionDelegate {
     func sessionDidUpdatePartialReply(_ text: String) {}
     func sessionDidInterruptReply() {}
+    func sessionDidReceiveVoiceStyle(_ style: String) {}
+    func sessionDidReceiveVoiceResult(_ result: VoiceSettingsResult) {}
     func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
 }
 
@@ -34,6 +38,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public let screenCapture = ScreenCaptureEngine()
     public let micCapture = MicCaptureEngine()
     private let replies = RealtimeReplyPlayer()
+    private let samplePlayer = RealtimeReplyPlayer()
+    private let sampleLock = NSLock()
+    private var playingSample = false
     public let executor = QuartzActionExecutor()
 
     private var urlSession: URLSession!
@@ -58,6 +65,24 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         config.waitsForConnectivity = false
         self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         wireMediaCallbacks()
+    }
+
+    public func requestVoiceSettings(_ value: VoicePreferences, id: String, preview: Bool) {
+        sendJSON(type: preview ? "voice.preview" : "voice.apply", data: [
+            "request_id": id, "name": value.name, "speed": value.speed, "style": value.style,
+        ])
+    }
+
+    public func playVoiceSample(_ pcm: Data, completion: @escaping (String?) -> Void) {
+        sampleLock.withLock { playingSample = true }
+        let finish: (String?) -> Void = { error in DispatchQueue.main.async { completion(error) } }
+        samplePlayer.enqueue(pcm, onComplete: { finish(nil) }, onFailure: { finish($0) })
+    }
+
+    public func stopVoiceSample(cancelRequest: Bool = false) {
+        if cancelRequest { sendJSON(type: "voice.cancel", data: [:]) }
+        samplePlayer.stop()
+        sampleLock.withLock { playingSample = false }
     }
 
     public func updateEndpoint(_ url: URL) {
@@ -287,6 +312,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func sendHandshake() {
+        let voice = VoicePreferences.audio()
         let displays = screenCapture.currentDisplays().map { d -> [String: Any] in
             ["id": d.id, "width": d.width, "height": d.height, "scale": d.scale]
         }
@@ -296,6 +322,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "modes": ["drive", "dry-run"],
             "displays": displays,
             "capabilities": ["fresh_frame", "virtual_cursor", "reply_pcm24"],
+            "voice": voice.name, "speed": voice.speed,
         ])
     }
 
@@ -373,7 +400,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 self.lastLevelReportTime = now
                 self.notifyMain { $0.sessionDidUpdateMicLevel(level) }
             }
-            guard !pcmData.isEmpty else { return }
+            // A preview must not be heard as a new instruction by the live session.
+            guard !pcmData.isEmpty, !self.sampleLock.withLock({ self.playingSample }) else { return }
             self.audioSeq &+= 1
             let ts = max(0, now - self.sessionStartTime)
             let packet = MediaPacketCodec.encode(
@@ -473,7 +501,15 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         let d = obj["data"] as? [String: Any] ?? [:]
 
         switch type {
+        case "voice.result":
+            guard let id = d["request_id"] as? String, let status = d["status"] as? String else { return }
+            let result = VoiceSettingsResult(id: id, status: status, message: d["message"] as? String,
+                                             pcm: (d["pcm"] as? String).flatMap { Data(base64Encoded: $0) })
+            notifyMain { $0.sessionDidReceiveVoiceResult(result) }
+
         case "session.created":
+            let style = d["voice_default_style"] as? String ?? ""
+            notifyMain { $0.sessionDidReceiveVoiceStyle(style) }
             sessionId = (d["session"] as? String) ?? ""
             notifyMain { $0.sessionDidChangeConnection(.connected, detail: d["provider"] as? String) }
             Task { await screenCapture.start(includeOwnWindows: includeOwnWindows) }

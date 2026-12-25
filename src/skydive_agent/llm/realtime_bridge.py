@@ -19,6 +19,7 @@ import inspect
 import json
 import time
 import urllib.request
+import uuid
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -250,6 +251,7 @@ class RealtimeSessionBridge:
         on_task_close: Callable[[str, str], Awaitable[None]],
         pcm24_to_16k: Callable[[bytes], bytes],
         voice_output: bool = False,
+        voice_options: azure.VoiceOptions = azure.VoiceOptions(),
     ) -> None:
         self._get_cfg = cfg_getter
         self._get_coord_space = coord_space_getter
@@ -269,6 +271,10 @@ class RealtimeSessionBridge:
         self._ready = asyncio.Event()
         self._azure_v1 = False
         self._voice_output = voice_output
+        self.voice_options = voice_options
+        self._voice_ack: asyncio.Future[dict[str, Any]] | None = None
+        self._voice_event_id: str | None = None
+        self._hearing = False
         self._voice_id: str | None = None
         self._voice_text = ""
         self._voice_generation = 0
@@ -397,6 +403,8 @@ class RealtimeSessionBridge:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_cancelled = True
+        if reason != "barge_in":
+            self._hearing = False
         if self._azure_voice:
             self._voice_generation += 1
             self._voice_id = None
@@ -704,30 +712,102 @@ class RealtimeSessionBridge:
             await self._close_task("completed", "completed")
         await self._set_label("Listening", None)
 
-    async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
+    @staticmethod
+    def _connect(ws_url: str, headers: dict[str, str]):
         import websockets
 
+        params = inspect.signature(websockets.connect).parameters
+        kwargs: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
+        if "additional_headers" in params:
+            kwargs["additional_headers"] = headers
+        elif "extra_headers" in params:
+            kwargs["extra_headers"] = headers
+        if "proxy" in params:
+            kwargs["proxy"] = resolve_ws_proxy(ws_url)
+        if "close_timeout" in params:
+            kwargs["close_timeout"] = 2
+        return websockets.connect(ws_url, **kwargs)
+
+    def _voice_endpoint(self) -> tuple[str, dict[str, str]]:
+        cfg = self._get_cfg()
+        url, headers = build_realtime_endpoint(cfg, "openai_realtime")
+        if not self._voice_output or self.active_provider() != "openai_realtime" or not azure.is_azure_v1(url, realtime=True):
+            raise azure.SessionRejected("请先在 API & Model 配置并保存 Azure OpenAI Realtime。")
+        if not headers.get("api-key"):
+            raise azure.SessionRejected("请先保存 Azure API Key。")
+        return url, headers
+
+    async def preview_voice(self, options: azure.VoiceOptions) -> str:
+        url, headers = self._voice_endpoint()
+        async with self._connect(url, headers) as ws:
+            return await azure.preview_audio(ws, options)
+
+    async def apply_voice(self, options: azure.VoiceOptions) -> str:
+        self._voice_endpoint()
+        if self._response_active or self._hearing or self._active_turn_opened_task or self._voice_ack is not None:
+            raise azure.SessionRejected("请等当前对话或操作结束后再保存。")
+        previous = self.voice_options
+        if self._ws is None and self._conn_task is None:
+            self.voice_options = options
+            return "deferred"
+        if not self._azure_voice or not self._ready.is_set() or self._ws is None:
+            raise azure.SessionRejected("实时连接尚未就绪，请稍后重试。")
+        if previous.name != options.name:
+            # Azure locks voice after the first audio response. Replace only this model session.
+            await self._teardown_socket()
+            self._conn_sig = None
+            self.voice_options = options
+            if await self.ensure_connected():
+                return "reconnected"
+            self.voice_options = previous
+            await self._teardown_socket()
+            self._conn_sig = None
+            raise azure.SessionRejected("音色切换失败。已还原设置，下次连接使用原音色。")
+
+        # A single reader consumes all Realtime events. Do not recv() a second time.
+        event_id = uuid.uuid4().hex
+        self._voice_event_id = event_id
+        self._voice_ack = asyncio.get_running_loop().create_future()
+        style = azure.voice_instructions(options.style)
+        try:
+            sent = await self._ws_send({
+                "type": "session.update", "event_id": event_id,
+                "session": {"type": "realtime", "instructions": style, "audio": {"output": {"speed": options.speed}}},
+            })
+            if not sent:
+                raise azure.SessionRejected("连接已中断，请重试。")
+            ack = await asyncio.wait_for(self._voice_ack, 8)
+            output = ack.get("audio", {}).get("output", {})
+            if (
+                ack.get("instructions") != style
+                or output.get("speed") != options.speed
+                or output.get("voice") != options.name
+            ):
+                raise azure.SessionRejected("Azure 返回的声音设置不匹配。")
+            self.voice_options = options
+            return "updated"
+        finally:
+            self._voice_ack = None
+            self._voice_event_id = None
+
+    async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
         self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
-        conn_params = inspect.signature(websockets.connect).parameters
         while not self._closed and self.active_provider() == provider and self._config_signature(provider) == expected_sig:
             cfg = self._get_cfg()
             ws_url, headers = build_realtime_endpoint(cfg, provider)
-            ws_kwargs: dict[str, Any] = {"max_size": 24 * 1024 * 1024}
-            if "additional_headers" in conn_params:
-                ws_kwargs["additional_headers"] = headers
-            elif "extra_headers" in conn_params:
-                ws_kwargs["extra_headers"] = headers
-            if "proxy" in conn_params:
-                ws_kwargs["proxy"] = resolve_ws_proxy(ws_url)
             try:
                 self._ready.clear()
                 self._response_active = False
-                async with websockets.connect(ws_url, **ws_kwargs) as ws:
+                async with self._connect(ws_url, headers) as ws:
                     if self._azure_v1:
-                        await asyncio.wait_for(azure.configure_realtime(ws, build_realtime_system_prompt(), voice=self._azure_voice), 8.0)
+                        await asyncio.wait_for(
+                            azure.configure_realtime(
+                                ws, build_realtime_system_prompt(), voice=self._azure_voice, options=self.voice_options,
+                            ), 8.0,
+                        )
                         self._ws = ws
                         self._ready.set()
-                        route = "proxy" if ws_kwargs.get("proxy") else "direct"
+                        route = "proxy" if resolve_ws_proxy(ws_url) else "direct"
                         print(f"[Azure] session.updated route={route} audio_out={self._azure_voice}", flush=True)
                         await self._consume_openai_realtime(ws)
                         continue
@@ -798,6 +878,9 @@ class RealtimeSessionBridge:
                     break
                 await asyncio.sleep(1.5)
             finally:
+                self._hearing = False
+                if self._voice_ack is not None and not self._voice_ack.done():
+                    self._voice_ack.set_exception(azure.SessionRejected("连接中断，声音设置未确认。"))
                 self._ws = None
 
     async def _voice_event(self, event: dict[str, Any]) -> None:
@@ -855,6 +938,13 @@ class RealtimeSessionBridge:
             ev = json.loads(raw)
             etype = str(ev.get("type") or "")
 
+            if self._voice_ack is not None and not self._voice_ack.done():
+                if etype == "session.updated":
+                    self._voice_ack.set_result(ev.get("session") or {})
+                    continue
+                if etype == "error" and (ev.get("error") or {}).get("event_id") == self._voice_event_id:
+                    self._voice_ack.set_exception(azure.SessionRejected("Azure 拒绝了本次声音设置。"))
+                    continue
             if etype == "response.created":
                 self._response_active = True
                 if self._azure_voice:
@@ -863,6 +953,7 @@ class RealtimeSessionBridge:
             elif self._azure_voice and etype.startswith("response."):
                 await self._voice_event(ev)
             elif etype == "input_audio_buffer.speech_started":
+                self._hearing = True
                 await self.cancel_current(reason="barge_in")
                 self._reset_turn_state(reset_steps=True)
                 if self._azure_voice:
@@ -871,6 +962,7 @@ class RealtimeSessionBridge:
                 await self._set_label("Listening", None)
                 await self._attach_openai_screen_item_if_needed(self._get_latest_frame(), force=False)
             elif etype == "input_audio_buffer.speech_stopped":
+                self._hearing = False
                 if self._azure_voice:
                     print("[Azure] speech_stopped", flush=True)
                 await self._emit("live.activity", who="user", active=False)
